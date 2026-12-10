@@ -207,7 +207,7 @@ export async function analyzeFixedCostsDetailed(
   snap.docs.forEach(doc => {
     const d = doc.data();
     if (d.type !== 'expense') return;
-    const date = d.date?.toDate() || new Date();
+    const date = typeof d.date?.toDate === 'function' ? d.date.toDate() : (d.date ? new Date(d.date) : new Date());
     const monthIdx = monthRanges.findIndex(({ start, end }) => date >= start && date <= end);
     if (monthIdx < 0) return;
 
@@ -269,9 +269,9 @@ export async function analyzeFixedCostsDetailed(
   const fixedCosts: FixedCostItem[] = [];
   const manualCandidates: FixedCostItem[] = [];
   const now = new Date();
-  const isCurrentMonthActual =
-    currentMonth.getFullYear() === now.getFullYear() &&
-    currentMonth.getMonth() === now.getMonth();
+  const currentRange = monthRanges[0];
+  const isCurrentPeriod = now >= currentRange.start && now <= currentRange.end;
+  const isFuturePeriod = now < currentRange.start;
   const todayDate = now.getDate();
 
   // 5. 각 가맹점 내에서 순수 수학적 3-Step 클러스터링 및 고정비 판정 (하드코딩 0%)
@@ -410,7 +410,7 @@ export async function analyzeFixedCostsDetailed(
       for (let j = 0; j < clusters.length; j++) {
         if (i === j || absorbed.has(j)) continue;
         const sub = clusters[j];
-        if (sub.cat !== main.cat) continue;
+        if (sub.grp !== main.grp || sub.cat !== main.cat) continue;
         const subMonths = new Set(sub.txs.map(t => t.monthIdx));
         if (subMonths.size >= 2 || sub.txs.length !== 1) continue;
 
@@ -561,8 +561,8 @@ export async function analyzeFixedCostsDetailed(
       // 조회 월(M0)과 직전 월(M1) 2개월 연속 미발생 시 이미 만기/종료된 고정비로 간주해 제외
       if (!hasM0 && !hasM1) return;
 
-      if (!hasM0 && isCurrentMonthActual) {
-        if (hasM1 && todayDate <= anchorDay + 2) {
+      if (!hasM0 && (isCurrentPeriod || isFuturePeriod)) {
+        if (hasM1 && (isFuturePeriod || todayDate <= anchorDay + 2)) {
           isPending = true;
         } else if (hasM1 && activeMonths.length >= 3) {
           isPending = true;

@@ -35,8 +35,30 @@ import { PendingTransaction, Category } from '../../types';
 import { formatCategoryLabel } from '../../utils/formatCategory';
 import { useFocusEffect } from '@react-navigation/native';
 import { scrapeSmsTransactions } from '../../services/SmsScrapingService';
+import {
+  parseNotificationDate,
+  findAutoCleanablePendingIds,
+  findCrossAppRelatedPendingIds,
+  hasPartnerCoupleDuplicate,
+  FirestoreTxSummary,
+} from '../../utils/pendingDedup';
+import { matchesCoupleBank } from '../../utils/coupleBank';
 
 const { width: SCREEN_WIDTH } = Dimensions.get('window');
+
+type CachedCategoryInfo = {
+  categoryId: string;
+  categoryName: string;
+  categoryGroup: string;
+  categoryIcon: string;
+};
+
+const MERCHANT_CAT_CACHE_TTL_MS = 3 * 60 * 1000;
+let merchantCategoryCache: {
+  householdId: string;
+  fetchedAt: number;
+  map: Record<string, CachedCategoryInfo>;
+} | null = null;
 
 const PendingTransactionsScreen: React.FC<{ navigation: any }> = ({ navigation }) => {
   const insets = useSafeAreaInsets();
@@ -51,6 +73,15 @@ const PendingTransactionsScreen: React.FC<{ navigation: any }> = ({ navigation }
   const [coupleBanks, setCoupleBanks] = useState<string[]>([]);
   const flatListRef = useRef<FlatList>(null);
   const [scrollY, setScrollY] = useState(0);
+  const loadRunIdRef = useRef(0);
+  const isMountedRef = useRef(true);
+
+  useEffect(() => {
+    isMountedRef.current = true;
+    return () => {
+      isMountedRef.current = false;
+    };
+  }, []);
 
   // 내역이 모두 사라졌을 때 스크롤 위치 초기화
   useEffect(() => {
@@ -90,162 +121,238 @@ const PendingTransactionsScreen: React.FC<{ navigation: any }> = ({ navigation }
   const [selectedIds, setSelectedIds] = useState<Set<string>>(new Set());
 
   // Firestore 거래 내역 기반 카테고리 매핑 (description → category)
-  const [merchantCategoryMap, setMerchantCategoryMap] = useState<Record<string, { categoryId: string; categoryName: string; categoryGroup: string; categoryIcon: string }>>({});
+  const [merchantCategoryMap, setMerchantCategoryMap] = useState<Record<string, CachedCategoryInfo>>(() =>
+    user?.householdId && merchantCategoryCache?.householdId === user.householdId
+      ? merchantCategoryCache.map
+      : {},
+  );
 
-  const loadPending = useCallback(async () => {
+  const loadPending = useCallback(async (forceRefresh: boolean = false) => {
+    const runId = ++loadRunIdRef.current;
     try {
-      setIsLoading(true);
-      let data = await getPendingTransactions();
+      // 1단계(로컬 즉시 로드): 네트워크 대기 없이 바로 화면 렌더링
+      const [localPending, , localBanks] = await Promise.all([
+        getPendingTransactions(),
+        initCategoryMapper(),
+        getCoupleAccountBanks(),
+      ]);
 
-      // 🟢 중복 자동 정리: Firestore에 이미 같은 금액+비슷한 시간(±10분)의 거래가 있으면 제거
-      // txHash가 아닌 금액+날짜 기반으로 체크 (같은 거래라도 알림 소스에 따라 merchant/issuer가 다를 수 있으므로)
-      if (user?.householdId && data && data.length > 0) {
-        const dedupResults = await Promise.all(
-          data.map(async (item) => {
-            if (!item.parsed.amount) return null;
-            try {
-              // 거래 시간 파싱 (parsed.dateTime 또는 receivedAt 사용)
-              let txDate: Date | null = null;
-              if (item.parsed.dateTime) {
-                // "09/14 19:03" 형태 → 현재 연도로 Date 생성
-                const m = item.parsed.dateTime.match(/(\d{2})\/(\d{2})\s+(\d{2}):(\d{2})/);
-                if (m) {
-                  const now = new Date();
-                  txDate = new Date(now.getFullYear(), parseInt(m[1], 10) - 1, parseInt(m[2], 10), parseInt(m[3], 10), parseInt(m[4], 10));
-                }
-              }
-              if (!txDate && item.receivedAt) {
-                txDate = new Date(item.receivedAt);
-              }
-              if (!txDate) return null;
+      if (!isMountedRef.current || loadRunIdRef.current !== runId) return;
 
-              // ±10분 범위로 Firestore 조회
-              const margin = 10 * 60 * 1000; // 10분
-              const startDate = new Date(txDate.getTime() - margin);
-              const endDate = new Date(txDate.getTime() + margin);
+      const effectiveBanks =
+        household?.coupleAccountBanks && household.coupleAccountBanks.length > 0
+          ? household.coupleAccountBanks
+          : localBanks;
 
-              const snap = await firestore()
-                .collection('households')
-                .doc(user.householdId!)
-                .collection('transactions')
-                .where('amount', '==', item.parsed.amount)
-                .where('date', '>=', startDate)
-                .where('date', '<=', endDate)
-                .limit(1)
-                .get();
-              return !snap.empty ? item.id : null;
-            } catch (e) {
-              return null;
-            }
-          })
-        );
+      setCoupleBanks(localBanks);
+      const data = localPending || [];
+      setPendingTransactions(data);
+      setIsLoading(false);
 
-        const toRemoveIds = dedupResults.filter((id): id is string => id !== null);
+      if (!user?.householdId || data.length === 0) return;
 
-        if (toRemoveIds.length > 0) {
-          await Promise.all(toRemoveIds.map(id => removePendingTransaction(id)));
-          data = data.filter(d => !toRemoveIds.includes(d.id));
-          console.log(`[PairBudget] 중복 거래 자동 정리: ${toRemoveIds.length}건 제거`);
+      const householdId = user.householdId;
+      const uid = user.uid;
+
+      const checkIsCoupleForClean = (item: PendingTransaction): boolean => {
+        if (coupleOverride[item.id] !== undefined) return coupleOverride[item.id];
+        if (effectiveBanks.length > 0 && item.parsed.packageName) {
+          return matchesCoupleBank(effectiveBanks, item.parsed.packageName, item.parsed.raw || '');
         }
-      }
+        return item.isCouple || false;
+      };
 
-      setPendingTransactions(data || []);
+      // 2단계(백그라운드 비동기 동기화): UI를 막지 않고 공동통장 중복 정리 + 카테고리 추천 보강
+      const syncPromise = Promise.all([
+        // (A) 공동통장 항목에 대해서만 모임원 선등록 중복 체크 (개인 거래는 쿼리 0건)
+        (async () => {
+          const coupleItems = data.filter(
+            item => Boolean(item.parsed.amount) && checkIsCoupleForClean(item),
+          );
+          if (coupleItems.length === 0) return;
 
-      // 🟢 Firestore 실제 거래 내역에서 카테고리 매핑 구성
-      // 1) 가맹점별 정확 일치 조회 → 기간 제한 없이 확실히 찾음
-      // 2) 최근 200건 일괄 로드 → 가맹점명이 다를 때 퍼지 매칭용
-      if (user?.householdId && data && data.length > 0) {
-        try {
-          const catMap: Record<string, { categoryId: string; categoryName: string; categoryGroup: string; categoryIcon: string }> = {};
+          try {
+            const docMap = new Map<string, FirestoreTxSummary>();
+            await Promise.all(
+              coupleItems.map(async item => {
+                try {
+                  const txDate = parseNotificationDate(item.parsed.dateTime, item.receivedAt);
+                  const margin = 10 * 60 * 1000;
+                  const startDate = new Date(txDate.getTime() - margin);
+                  const endDate = new Date(txDate.getTime() + margin);
 
-          // 대기 내역에서 고유한 가맹점명 추출
-          const uniqueMerchants = new Set<string>();
-          for (const item of data) {
-            const merchant = (item.parsed.merchant || '').trim();
-            if (merchant && merchant.length >= 2) {
-              uniqueMerchants.add(merchant);
+                  const snap = await firestore()
+                    .collection('households')
+                    .doc(householdId)
+                    .collection('transactions')
+                    .where('amount', '==', item.parsed.amount)
+                    .where('date', '>=', startDate)
+                    .where('date', '<=', endDate)
+                    .get();
+
+                  snap.docs.forEach(docSnap => {
+                    if (docMap.has(docSnap.id)) return;
+                    const d = docSnap.data();
+                    const txDateVal = d.date?.toDate ? d.date.toDate() : new Date(d.date);
+                    docMap.set(docSnap.id, {
+                      id: docSnap.id,
+                      amount: d.amount || 0,
+                      date: txDateVal,
+                      type: d.type,
+                      txHash: d.txHash,
+                      createdBy: d.createdBy,
+                      isCouple: Boolean(d.isCouple),
+                    });
+                  });
+                } catch {
+                  // 단건 조회 실패 시 다른 항목 정리는 계속 진행
+                }
+              }),
+            );
+
+            if (!isMountedRef.current || loadRunIdRef.current !== runId) return;
+
+            const toRemoveIds = findAutoCleanablePendingIds(
+              coupleItems,
+              Array.from(docMap.values()),
+              uid,
+              checkIsCoupleForClean,
+            );
+
+            if (toRemoveIds.length > 0) {
+              const removeSet = new Set(toRemoveIds);
+              await Promise.all(toRemoveIds.map(id => removePendingTransaction(id)));
+              if (!isMountedRef.current || loadRunIdRef.current !== runId) return;
+              setPendingTransactions(prev => prev.filter(d => !removeSet.has(d.id)));
+              console.log(`[PairBudget] 공동통장 선등록 중복 자동 정리: ${toRemoveIds.length}건 제거`);
             }
+          } catch (e) {
+            console.warn('[PairBudget] 중복 자동 정리 실패:', e);
           }
+        })(),
 
-          // [병렬 실행] 가맹점별 정확 일치 쿼리 + 최근 200건 벌크 로드
-          const exactQueries = Array.from(uniqueMerchants).map(async (merchant) => {
-            try {
-              const snap = await firestore()
-                .collection('households')
-                .doc(user.householdId!)
-                .collection('transactions')
-                .where('description', '==', merchant)
-                .orderBy('date', 'desc')
-                .limit(1)
-                .get();
+        // (B) Firestore 카테고리 매핑 보강 (TTL 3분 캐시 + 미학습 가맹점만 쿼리 + 벌크 150건)
+        (async () => {
+          try {
+            const cacheValid =
+              !forceRefresh &&
+              merchantCategoryCache !== null &&
+              merchantCategoryCache.householdId === householdId &&
+              Date.now() - merchantCategoryCache.fetchedAt < MERCHANT_CAT_CACHE_TTL_MS;
 
-              if (!snap.empty) {
-                const tx = snap.docs[0].data();
-                catMap[merchant] = {
-                  categoryId: tx.categoryId || '',
-                  categoryName: tx.categoryName || '',
-                  categoryGroup: tx.categoryGroup || tx.categoryName || '',
-                  categoryIcon: tx.categoryIcon || 'cash-outline',
-                };
+            const baseMap: Record<string, CachedCategoryInfo> =
+              merchantCategoryCache?.householdId === householdId
+                ? { ...merchantCategoryCache.map }
+                : {};
+
+            const uncachedMerchants = new Set<string>();
+            for (const item of data) {
+              const merchant = (item.parsed.merchant || '').trim();
+              if (!merchant || merchant.length < 2) continue;
+              const txType = item.parsed.incomeOrExpense === 'income' ? 'income' : 'expense';
+              if (!baseMap[merchant] && !getLearnedMapping(merchant, txType)) {
+                uncachedMerchants.add(merchant);
               }
-            } catch (_) { /* 개별 실패 시 스킵 */ }
-          });
+            }
 
-          const bulkQuery = (async () => {
-            try {
-              const snap = await firestore()
-                .collection('households')
-                .doc(user.householdId!)
-                .collection('transactions')
-                .orderBy('date', 'desc')
-                .limit(500)
-                .get();
+            if (cacheValid && uncachedMerchants.size === 0) {
+              setMerchantCategoryMap(baseMap);
+              return;
+            }
 
-              snap.docs.forEach(doc => {
-                const tx = doc.data();
-                const desc = (tx.description || '').trim();
-                // 정확 일치가 이미 있으면 덮어쓰지 않음 (정확 일치가 우선)
-                if (desc && !catMap[desc]) {
-                  catMap[desc] = {
+            const catMap: Record<string, CachedCategoryInfo> = { ...baseMap };
+
+            const exactQueries = Array.from(uncachedMerchants).map(async merchant => {
+              try {
+                const snap = await firestore()
+                  .collection('households')
+                  .doc(householdId)
+                  .collection('transactions')
+                  .where('description', '==', merchant)
+                  .orderBy('date', 'desc')
+                  .limit(1)
+                  .get();
+
+                if (!snap.empty) {
+                  const tx = snap.docs[0].data();
+                  catMap[merchant] = {
                     categoryId: tx.categoryId || '',
                     categoryName: tx.categoryName || '',
                     categoryGroup: tx.categoryGroup || tx.categoryName || '',
                     categoryIcon: tx.categoryIcon || 'cash-outline',
                   };
                 }
-              });
-            } catch (_) { /* 벌크 로드 실패 시 정확 일치 결과만 사용 */ }
-          })();
+              } catch (_) {
+                /* 개별 실패 시 스킵 */
+              }
+            });
 
-          await Promise.all([...exactQueries, bulkQuery]);
-          setMerchantCategoryMap(catMap);
-        } catch (e) {
-          console.warn('[PairBudget] Firestore 카테고리 매핑 로드 실패:', e);
-        }
+            const bulkQuery = cacheValid
+              ? Promise.resolve()
+              : (async () => {
+                  try {
+                    const snap = await firestore()
+                      .collection('households')
+                      .doc(householdId)
+                      .collection('transactions')
+                      .orderBy('date', 'desc')
+                      .limit(150)
+                      .get();
+
+                    snap.docs.forEach(doc => {
+                      const tx = doc.data();
+                      const desc = (tx.description || '').trim();
+                      if (desc && !catMap[desc]) {
+                        catMap[desc] = {
+                          categoryId: tx.categoryId || '',
+                          categoryName: tx.categoryName || '',
+                          categoryGroup: tx.categoryGroup || tx.categoryName || '',
+                          categoryIcon: tx.categoryIcon || 'cash-outline',
+                        };
+                      }
+                    });
+                  } catch (_) {
+                    /* 벌크 로드 실패 시 정확 일치 결과만 사용 */
+                  }
+                })();
+
+            await Promise.all([...exactQueries, bulkQuery]);
+            if (!isMountedRef.current || loadRunIdRef.current !== runId) return;
+
+            merchantCategoryCache = {
+              householdId,
+              fetchedAt: cacheValid && merchantCategoryCache ? merchantCategoryCache.fetchedAt : Date.now(),
+              map: catMap,
+            };
+            setMerchantCategoryMap(catMap);
+          } catch (e) {
+            console.warn('[PairBudget] Firestore 카테고리 매핑 로드 실패:', e);
+          }
+        })(),
+      ]);
+
+      // 당겨서 새로고침 시에만 백그라운드 동기화 완료까지 대기
+      if (forceRefresh) {
+        await syncPromise;
       }
     } catch (e) {
       console.error('Failed to load pending transactions:', e);
-    } finally {
-      setIsLoading(false);
+      if (isMountedRef.current) setIsLoading(false);
     }
-  }, [user?.householdId]);
+  }, [user?.householdId, user?.uid, household?.coupleAccountBanks]);
 
-  // 화면 포커스 시마다 자동 새로고침 (알림 탭 → 재진입 시 포함)
+  // 화면 포커스 시마다 즉시 반영 (알림 탭 → 재진입 시 포함)
   useFocusEffect(
     useCallback(() => {
-      // 학습된 카테고리 매핑 + 공동 계좌 + 대기 내역 동시 로드
-      Promise.all([
-        initCategoryMapper(),
-        getCoupleAccountBanks().then(banks => setCoupleBanks(banks)),
-      ]).then(() => loadPending());
-    }, [loadPending])
+      loadPending(false);
+    }, [loadPending]),
   );
 
   // 앱이 백그라운드에서 돌아올 때 자동 새로고침 (이미 이 화면에 있는 상태에서 알림 수신 후 복귀)
   useEffect(() => {
-    const subscription = AppState.addEventListener('change', (nextState) => {
+    const subscription = AppState.addEventListener('change', nextState => {
       if (nextState === 'active') {
-        loadPending();
+        loadPending(false);
       }
     });
     return () => subscription.remove();
@@ -278,12 +385,7 @@ const PendingTransactionsScreen: React.FC<{ navigation: any }> = ({ navigation }
   const getIsCouple = (item: PendingTransaction): boolean => {
     if (coupleOverride[item.id] !== undefined) return coupleOverride[item.id];
     if (coupleBanks.length > 0 && item.parsed.packageName) {
-      return coupleBanks.some(entry => {
-        const [pkg, keyword] = entry.split(':');
-        if (pkg !== item.parsed.packageName) return false;
-        if (!keyword) return true;
-        return (item.parsed.raw || '').includes(keyword);
-      });
+      return matchesCoupleBank(coupleBanks, item.parsed.packageName, item.parsed.raw || '');
     }
     return item.isCouple || false;
   };
@@ -409,17 +511,28 @@ const PendingTransactionsScreen: React.FC<{ navigation: any }> = ({ navigation }
       );
 
 
-      const existingSnap = await firestore()
-        .collection('households')
-        .doc(user.householdId)
-        .collection('transactions')
-        .where('txHash', '==', txHash)
-        .limit(1)
-        .get();
+      const currentIsCouple = getIsCouple(item);
+      let hasPartnerDuplicate = false;
+      if (currentIsCouple) {
+        const existingSnap = await firestore()
+          .collection('households')
+          .doc(user.householdId)
+          .collection('transactions')
+          .where('txHash', '==', txHash)
+          .get();
 
+        hasPartnerDuplicate = hasPartnerCoupleDuplicate(
+          currentIsCouple,
+          existingSnap.docs.map(d => {
+            const data = d.data();
+            return { createdBy: data.createdBy, isCouple: Boolean(data.isCouple) };
+          }),
+          user.uid,
+        );
+      }
 
-      if (!existingSnap.empty) {
-        // 이미 등록된 거래 → 대기 목록에서만 제거
+      if (hasPartnerDuplicate) {
+        // 모임원이 이미 등록한 공동통장 거래 → 대기 목록에서만 제거
         await removePendingTransaction(item.id);
         setPendingTransactions(prev => prev.filter(t => t.id !== item.id));
         showAlert({ title: '알림', message: '이미 등록된 거래입니다. (공동통장 중복 방지)', icon: 'info' });
@@ -439,25 +552,12 @@ const PendingTransactionsScreen: React.FC<{ navigation: any }> = ({ navigation }
           categoryGroup: (category as any)?.group || category?.name || '기타',
           categoryIcon: category?.icon || 'cash-outline',
           description,
-          date: (() => {
-            if (!item.parsed.dateTime) return new Date(item.receivedAt);
-            const dt = item.parsed.dateTime;
-            // MM/DD HH:MM → YYYY-MM-DDTHH:MM (Hermes 호환 ISO 형식)
-            const m = dt.match(/(\d{1,2})\/(\d{1,2})\s+(\d{2}):(\d{2})/);
-            if (m) {
-              const year = new Date().getFullYear();
-              const month = m[1].padStart(2, '0');
-              const day = m[2].padStart(2, '0');
-              return new Date(`${year}-${month}-${day}T${m[3]}:${m[4]}:00`);
-            }
-            const parsed = new Date(dt);
-            return isNaN(parsed.getTime()) ? new Date(item.receivedAt) : parsed;
-          })(),
+          date: parseNotificationDate(item.parsed.dateTime, item.receivedAt),
           createdBy: user.uid,
           createdByName: user.displayName || '',
           source: 'auto',
           cardIssuer: item.parsed.cardIssuer || null,
-          isCouple: getIsCouple(item),
+          isCouple: currentIsCouple,
           memo: item.parsed.raw || null,
           txHash,
           createdAt: new Date(),
@@ -473,17 +573,11 @@ const PendingTransactionsScreen: React.FC<{ navigation: any }> = ({ navigation }
           ? learnCategoryMapping(merchant, category.id, category.name, (category as any).group, txType)
           : Promise.resolve(),
         // 등록된 거래 기록 (다른 앱에서 같은 거래 알림 오면 무시)
-        addApprovedTransaction(amount, item.parsed.cardIssuer || '', item.parsed.dateTime || ''),
+        addApprovedTransaction(amount, item.parsed.cardIssuer || '', item.parsed.dateTime || '', item.parsed.packageName),
       ]).catch(e => console.warn('[PairBudget] 후처리 오류 (무시 가능):', e));
 
-      // 🟢 같은 금액 + 다른 앱의 pending 자동 삭제 (같은 결제의 중복 알림 정리)
-      const relatedIds: string[] = [];
-      pendingTransactions.forEach(p => {
-        if (p.id === item.id) return; // 방금 등록한 건은 제외
-        if (p.parsed.amount !== amount) return; // 금액 다르면 패스
-        if (p.parsed.packageName === item.parsed.packageName) return; // 같은 앱이면 패스 (진짜 다른 결제일 수 있음)
-        relatedIds.push(p.id);
-      });
+      // 🟢 같은 금액 + 같은 타입 + ±10분 이내 + 다른 앱의 pending 자동 삭제 (같은 결제의 중복 알림 정리)
+      const relatedIds = findCrossAppRelatedPendingIds(item, amount, txType, pendingTransactions);
       if (relatedIds.length > 0) {
         Promise.all(relatedIds.map(id => removePendingTransaction(id)))
           .catch(e => console.warn('[PairBudget] 중복 pending 정리 오류:', e));
@@ -697,15 +791,27 @@ const PendingTransactionsScreen: React.FC<{ navigation: any }> = ({ navigation }
                   item.receivedAt,
                 );
 
-                const dupSnap = await firestore()
-                  .collection('households')
-                  .doc(user.householdId!)
-                  .collection('transactions')
-                  .where('txHash', '==', txHash)
-                  .limit(1)
-                  .get();
+                const currentIsCouple = getIsCouple(item);
+                let hasPartnerDuplicate = false;
+                if (currentIsCouple) {
+                  const dupSnap = await firestore()
+                    .collection('households')
+                    .doc(user.householdId!)
+                    .collection('transactions')
+                    .where('txHash', '==', txHash)
+                    .get();
 
-                if (!dupSnap.empty) {
+                  hasPartnerDuplicate = hasPartnerCoupleDuplicate(
+                    currentIsCouple,
+                    dupSnap.docs.map(d => {
+                      const data = d.data();
+                      return { createdBy: data.createdBy, isCouple: Boolean(data.isCouple) };
+                    }),
+                    user.uid,
+                  );
+                }
+
+                if (hasPartnerDuplicate) {
                   await removePendingTransaction(item.id);
                   successCount++;
                   continue;
@@ -723,25 +829,12 @@ const PendingTransactionsScreen: React.FC<{ navigation: any }> = ({ navigation }
                     categoryGroup: (category as any)?.group || category?.name || '기타',
                     categoryIcon: category?.icon || 'cash-outline',
                     description,
-                    date: (() => {
-                      if (!item.parsed.dateTime) return new Date(item.receivedAt);
-                      const dt = item.parsed.dateTime;
-                      // MM/DD HH:MM → YYYY-MM-DDTHH:MM (Hermes 호환 ISO 형식)
-                      const m = dt.match(/(\d{1,2})\/(\d{1,2})\s+(\d{2}):(\d{2})/);
-                      if (m) {
-                        const year = new Date().getFullYear();
-                        const month = m[1].padStart(2, '0');
-                        const day = m[2].padStart(2, '0');
-                        return new Date(`${year}-${month}-${day}T${m[3]}:${m[4]}:00`);
-                      }
-                      const parsed = new Date(dt);
-                      return isNaN(parsed.getTime()) ? new Date(item.receivedAt) : parsed;
-                    })(),
+                    date: parseNotificationDate(item.parsed.dateTime, item.receivedAt),
                     createdBy: user.uid,
                     createdByName: user.displayName || '',
                     source: 'auto',
                     cardIssuer: item.parsed.cardIssuer || null,
-                    isCouple: getIsCouple(item),
+                    isCouple: currentIsCouple,
                     memo: item.parsed.raw || null,
                     txHash,
                     createdAt: new Date(),
@@ -755,7 +848,7 @@ const PendingTransactionsScreen: React.FC<{ navigation: any }> = ({ navigation }
                 if (merchant && category) {
                   await learnCategoryMapping(merchant, category.id, category.name, (category as any).group, bulkTxType);
                 }
-                await addApprovedTransaction(item.parsed.amount || 0, item.parsed.cardIssuer || '', item.parsed.dateTime || '');
+                await addApprovedTransaction(item.parsed.amount || 0, item.parsed.cardIssuer || '', item.parsed.dateTime || '', item.parsed.packageName);
                 successCount++;
               } catch (err: any) {
                 console.error(`Failed to register item ${item.id}:`, err);
@@ -1072,7 +1165,7 @@ const PendingTransactionsScreen: React.FC<{ navigation: any }> = ({ navigation }
                 refreshing={refreshing}
                 onRefresh={async () => {
                   setRefreshing(true);
-                  await loadPending();
+                  await loadPending(true);
                   setRefreshing(false);
                 }}
                 tintColor={Colors.Primary}
@@ -1250,7 +1343,7 @@ const PendingTransactionsScreen: React.FC<{ navigation: any }> = ({ navigation }
                 refreshing={refreshing}
                 onRefresh={async () => {
                   setRefreshing(true);
-                  await loadPending();
+                  await loadPending(true);
                   setRefreshing(false);
                 }}
                 tintColor={Colors.Primary}
@@ -1536,6 +1629,7 @@ const styles = StyleSheet.create({
     flexDirection: 'row',
     justifyContent: 'space-between',
     alignItems: 'center',
+    gap: 8,
     marginBottom: 10,
   },
   cardHeaderLeft: {
@@ -1547,6 +1641,7 @@ const styles = StyleSheet.create({
   cardIssuerRow: {
     flexDirection: 'row',
     alignItems: 'center',
+    flexWrap: 'wrap',
     gap: 6,
   },
   bankBadge: {
@@ -1578,6 +1673,7 @@ const styles = StyleSheet.create({
   amount: {
     fontSize: 18,
     fontWeight: '700',
+    flexShrink: 0,
   },
 
   // Title (간결)

@@ -28,6 +28,12 @@ import {
   generateTransactionHash,
 } from './BankNotificationParser';
 import { autoMapCategory, initCategoryMapper, learnCategoryMapping, getLearnedMapping } from './CategoryAutoMapper';
+import {
+  findDuplicatePendingIndex,
+  isApprovedCrossAppDuplicate,
+  ApprovedTxRecord,
+} from '../utils/pendingDedup';
+import { matchesCoupleBank } from '../utils/coupleBank';
 
 // ---------------------------------------------------------------------------
 // Constants
@@ -346,15 +352,10 @@ async function headlessNotificationHandler(rawNotification: any): Promise<void> 
   ].filter(Boolean).join(' ');
 
   const coupleBanks = await getCoupleAccountBanks();
-  const isCouple = coupleBanks.some(entry => {
-    const [pkg, keyword] = entry.split(':');
-    if (pkg !== packageName) return false;
-    if (!keyword) return true;
-    return fullTextToMatch.includes(keyword);
-  });
+  const isCouple = matchesCoupleBank(coupleBanks, packageName, fullTextToMatch);
 
   // 이미 승인(등록)된 거래인지 확인 (등록 후 다른 앱에서 같은 거래 알림이 들어오는 경우 방지)
-  if (parsed.amount && await isAlreadyApproved(parsed.amount, parsed.cardIssuer || '', parsed.dateTime || '')) {
+  if (parsed.amount && await isAlreadyApproved(parsed.amount, parsed.cardIssuer || '', parsed.dateTime || '', packageName)) {
     console.log('[PairBudget] ⏭️ 이미 등록된 거래 감지 → 스킵:', parsed.amount, parsed.cardIssuer, parsed.dateTime);
     return;
   }
@@ -370,175 +371,50 @@ async function headlessNotificationHandler(rawNotification: any): Promise<void> 
   // 🟢 알림 중복 방지 (Deduplication) 로직
   const existing = await readPending();
   console.log(`[PairBudget] 🔍 dedup 시작: pending=${existing.length}건, 새알림=${parsed.amount}원 ${parsed.incomeOrExpense} issuer=${parsed.cardIssuer} dt=${parsed.dateTime} pkg=${packageName}`);
-  let duplicateIndex = -1;
-  for (let i = 0; i < existing.length; i++) {
-    const p = existing[i];
-    const timeDiffMs = new Date().getTime() - new Date(p.receivedAt).getTime();
-
-    // 거래시간(dateTime)이 동일하면 수신시각 차이 무관하게 중복 후보 유지
-    // (같은 거래가 앱 알림 + SMS로 시차를 두고 올 수 있음)
-    const newDt = (parsed.dateTime || '').trim();
-    const existDt = (p.parsed.dateTime || '').trim();
-    const hasSameDateTime = newDt !== '' && existDt !== '' && newDt === existDt;
-
-    if (!hasSameDateTime && timeDiffMs >= 15 * 60 * 1000) continue; // 거래시간 다르고 15분 이상이면 다른 거래
-
-    // 같은 금액 + 같은 입출금 타입이면 중복 후보
-    if (p.parsed.amount !== parsed.amount) continue;
-    if (p.parsed.incomeOrExpense !== parsed.incomeOrExpense) continue;
-
-    // 🟢 같은 앱(packageName)에서 온 알림이면 → 별개 거래 (중복 아님)
-    // quickHash(L259)가 완전 동일한 알림을 이미 잡으므로, 여기까지 온 건 rawText가 다른 = 다른 거래
-    if (packageName && p.parsed.packageName && packageName === p.parsed.packageName) {
-      continue;
-    }
-
-    // 1. [피드백 반영] 같은 은행(카드사) + 같은 금액 + 같은 시간(15분 내)이면 가맹점이 다르게 파싱돼도 무조건 중복 1건으로!
-    const issuer1 = (parsed.cardIssuer || '').toLowerCase().replace(/\s+/g, '');
-    const issuer2 = (p.parsed.cardIssuer || '').toLowerCase().replace(/\s+/g, '');
-    
-    // 둘 다 issuer가 있고 서로 다르면 → 확실히 다른 은행
-    const bothHaveIssuer = issuer1 !== '' && issuer2 !== '';
-    const isDefinitelyDifferentIssuer = bothHaveIssuer && 
-                         !issuer1.includes(issuer2) && !issuer2.includes(issuer1);
-    // 같은 은행이거나, 한쪽이 unknown이면 → 시간 기반 중복 체크 진행
-    const isSameOrUnknownIssuer = !isDefinitelyDifferentIssuer;
-                         
-    if (isSameOrUnknownIssuer) {
-      // 거래 시간(알림 원문에서 파싱된 시간) 비교
-      const t1 = (parsed.dateTime || '').trim();
-      const t2 = (p.parsed.dateTime || '').trim();
-
-      // "MM/DD HH:MM" → 총 분 수로 변환 (크로스앱 ±10분 비교용)
-      const toMin = (dt: string): number | null => {
-        const m = dt.match(/(\d{2})\/(\d{2})\s+(\d{2}):(\d{2})/);
-        if (!m) return null;
-        return parseInt(m[1], 10) * 43200 + parseInt(m[2], 10) * 1440 + parseInt(m[3], 10) * 60 + parseInt(m[4], 10);
-      };
-      
-      // 둘 다 dateTime이 있는 경우
-      if (t1 && t2) {
-        if (t1 === t2) {
-          duplicateIndex = i;
-          break;
-        }
-        // 정확히 같지 않더라도 ±10분 이내면 중복 (SMS vs 앱 알림 시간차)
-        const m1 = toMin(t1);
-        const m2 = toMin(t2);
-        if (m1 !== null && m2 !== null && Math.abs(m1 - m2) <= 10) {
-          duplicateIndex = i;
-          break;
-        }
-        continue; // 10분 이상 차이나면 확실히 다른 거래
-      }
-      
-      // 한쪽만 dateTime이 있는 경우 → receivedAt을 MM/DD HH:MM 형식으로 변환해서 비교
-      if (t1 || t2) {
-        const knownTime = t1 || t2;
-        // dateTime이 없는 쪽의 receivedAt을 같은 형식으로 변환
-        const fallbackDate = t1 ? new Date(p.receivedAt) : new Date();
-        const mm = String(fallbackDate.getMonth() + 1).padStart(2, '0');
-        const dd = String(fallbackDate.getDate()).padStart(2, '0');
-        const hh = String(fallbackDate.getHours()).padStart(2, '0');
-        const min = String(fallbackDate.getMinutes()).padStart(2, '0');
-        const fallbackTimeStr = `${mm}/${dd} ${hh}:${min}`;
-        
-        // ±10분 이내면 중복
-        const knownMin = toMin(knownTime);
-        const fallbackMin = toMin(fallbackTimeStr);
-        if (knownMin !== null && fallbackMin !== null && Math.abs(knownMin - fallbackMin) <= 10) {
-          duplicateIndex = i;
-          break;
-        }
-        continue;
-      }
-      
-      // 둘 다 dateTime 파싱 못 한 경우 → receivedAt 차이로 판별 (2분 이상이면 별도 거래)
-      const receivedDiffMs = Math.abs(new Date().getTime() - new Date(p.receivedAt).getTime());
-      if (receivedDiffMs > 120 * 1000) {
-        continue;
-      }
-      duplicateIndex = i;
-      break;
-    }
-
-    // issuer가 다르고 다른 앱에서 온 같은 금액 → ±10분 이내면 중복 (같은 결제의 다른 알림)
-    if (parsed.packageName && p.parsed.packageName && parsed.packageName !== p.parsed.packageName) {
-      const t1 = (parsed.dateTime || '').trim();
-      const t2 = (p.parsed.dateTime || '').trim();
-
-      // "MM/DD HH:MM" → 총 분 수로 변환
-      const toMinutes = (dt: string): number | null => {
-        const m = dt.match(/(\d{2})\/(\d{2})\s+(\d{2}):(\d{2})/);
-        if (!m) return null;
-        return parseInt(m[1], 10) * 43200 + parseInt(m[2], 10) * 1440 + parseInt(m[3], 10) * 60 + parseInt(m[4], 10);
-      };
-
-      // 둘 다 dateTime이 있는 경우 → ±10분 이내면 중복
-      if (t1 && t2) {
-        const m1 = toMinutes(t1);
-        const m2 = toMinutes(t2);
-        if (m1 !== null && m2 !== null && Math.abs(m1 - m2) <= 10) {
-          duplicateIndex = i;
-          break;
-        }
-        continue;
-      }
-
-      // 한쪽만 dateTime이 있는 경우 → receivedAt을 변환해서 ±10분 비교
-      if (t1 || t2) {
-        const knownTime = t1 || t2;
-        const fallbackDate = t1 ? new Date(p.receivedAt) : new Date();
-        const mm = String(fallbackDate.getMonth() + 1).padStart(2, '0');
-        const dd = String(fallbackDate.getDate()).padStart(2, '0');
-        const hh = String(fallbackDate.getHours()).padStart(2, '0');
-        const mn = String(fallbackDate.getMinutes()).padStart(2, '0');
-        const knownMin = toMinutes(knownTime);
-        const fallbackMin = toMinutes(`${mm}/${dd} ${hh}:${mn}`);
-        if (knownMin !== null && fallbackMin !== null && Math.abs(knownMin - fallbackMin) <= 10) {
-          duplicateIndex = i;
-          break;
-        }
-        continue;
-      }
-
-      // 둘 다 dateTime이 없으면 → receivedAt 15분 이내(L343 통과)이므로 중복 처리
-      duplicateIndex = i;
-      break;
-    }
-
-    // 2. 같은 앱에서 온 알림이고, 가맹점명이 양쪽 다 있고 서로 포함 관계이면 중복
-    const m1 = (parsed.merchant || '').replace(/\s+/g, '');
-    const m2 = (p.parsed.merchant || '').replace(/\s+/g, '');
-    
-    // 가맹점명이 양쪽 다 있고 서로 확실히 다르면 -> 스킵
-    if (m1 && m2 && m1 !== m2 && !m1.includes(m2) && !m2.includes(m1)) {
-      continue;
-    }
-
-    // 가맹점명이 포함 관계이면 중복
-    if (m1 && m2 && (m1.includes(m2) || m2.includes(m1))) {
-      duplicateIndex = i;
-      break;
-    }
-    // 가맹점명이 한쪽만 없으면 → 중복 판정하지 않음 (별개 거래로 취급)
-  }
+  const duplicateIndex = findDuplicatePendingIndex(existing, parsed, packageName);
 
   if (duplicateIndex >= 0) {
+    const target = existing[duplicateIndex];
+    const existingWasCouple = Boolean(target.isCouple);
+    const mergedIsCouple = existingWasCouple || isCouple;
+    let shouldWrite = false;
+
+    if (mergedIsCouple !== existingWasCouple) {
+      target.isCouple = mergedIsCouple;
+      shouldWrite = true;
+    }
+
+    // 기존 건은 개인이었으나 새 알림이 공동 통장 키워드에 매칭된 경우 원문/패키지명 승격
+    if (!existingWasCouple && isCouple) {
+      target.parsed.packageName = packageName;
+      target.parsed.raw = parsed.raw;
+      shouldWrite = true;
+    }
+
     // 중복이지만, 새 알림의 가맹점명이 더 길면 기존 것을 업데이트
-    const existingMerchant = existing[duplicateIndex].parsed.merchant || '';
+    const existingMerchant = target.parsed.merchant || '';
     const newMerchant = parsed.merchant || '';
-    if (newMerchant.length > existingMerchant.length) {
-      existing[duplicateIndex].parsed.merchant = newMerchant;
-      // raw도 더 긴 것으로 갱신 (원문 접기에 표시됨)
-      if (parsed.raw.length > existing[duplicateIndex].parsed.raw.length) {
-        existing[duplicateIndex].parsed.raw = parsed.raw;
+    const merchantImproved = newMerchant.length > existingMerchant.length;
+
+    if (merchantImproved) {
+      target.parsed.merchant = newMerchant;
+      // 공동 통장 키워드가 기존 원문에만 있다면 raw 덮어쓰기 방지 (개인 오분류 차단)
+      const wouldLoseCoupleKeyword = existingWasCouple && !isCouple;
+      if (!wouldLoseCoupleKeyword && parsed.raw.length > target.parsed.raw.length) {
+        target.parsed.raw = parsed.raw;
       }
       // suggestedCategory도 새 알림의 것이 더 정확할 수 있으므로 갱신
-      if (suggestedCategoryObj && !existing[duplicateIndex].suggestedCategory) {
-        existing[duplicateIndex].suggestedCategory = suggestedCategoryObj;
+      if (suggestedCategoryObj && !target.suggestedCategory) {
+        target.suggestedCategory = suggestedCategoryObj;
       }
+      shouldWrite = true;
+    }
+
+    if (shouldWrite) {
       await writePending(existing);
+    }
+
+    if (merchantImproved) {
       console.log('[PairBudget] 중복 알림: 더 긴 가맹점명으로 갱신:', newMerchant);
 
       // 상단 알림도 갱신 (더 상세한 정보로 업데이트)
@@ -799,13 +675,24 @@ export async function addPendingTransactions(items: PendingTransaction[]): Promi
 const APPROVED_HASHES_KEY = '@PairBudget:approvedTxHashes';
 
 /**
- * 승인된 거래의 금액+은행+시간 정보를 저장 (등록 후 같은 거래 재감지 방지)
+ * 승인된 거래의 금액+은행+시간+앱 정보를 저장 (등록 후 다른 앱에서 같은 거래 재감지 방지)
  */
-export async function addApprovedTransaction(amount: number, issuer: string, dateTime: string): Promise<void> {
+export async function addApprovedTransaction(
+  amount: number,
+  issuer: string,
+  dateTime: string,
+  packageName?: string,
+): Promise<void> {
   try {
     const json = await SecureStorage.getItem(APPROVED_HASHES_KEY);
-    const list: Array<{ amount: number; issuer: string; dateTime: string; approvedAt: number }> = json ? JSON.parse(json) : [];
-    list.push({ amount, issuer: (issuer || '').toLowerCase().replace(/\s+/g, ''), dateTime: (dateTime || '').trim(), approvedAt: Date.now() });
+    const list: ApprovedTxRecord[] = json ? JSON.parse(json) : [];
+    list.push({
+      amount,
+      issuer: (issuer || '').toLowerCase().replace(/\s+/g, ''),
+      dateTime: (dateTime || '').trim(),
+      packageName,
+      approvedAt: Date.now(),
+    });
     // 최대 200개, 7일 이내만 유지
     const weekAgo = Date.now() - 7 * 24 * 60 * 60 * 1000;
     const trimmed = list.filter(l => l.approvedAt > weekAgo).slice(-200);
@@ -816,38 +703,19 @@ export async function addApprovedTransaction(amount: number, issuer: string, dat
 }
 
 /**
- * 승인된 거래 목록에서 같은 거래가 있는지 확인
+ * 승인된 거래 목록에서 다른 앱의 동일 거래가 있는지 확인
  */
-export async function isAlreadyApproved(amount: number, issuer: string, dateTime: string): Promise<boolean> {
+export async function isAlreadyApproved(
+  amount: number,
+  issuer: string,
+  dateTime: string,
+  packageName?: string,
+): Promise<boolean> {
   try {
     const json = await SecureStorage.getItem(APPROVED_HASHES_KEY);
     if (!json) return false;
-    const list: Array<{ amount: number; issuer: string; dateTime: string; approvedAt: number }> = JSON.parse(json);
-    const normalizedIssuer = (issuer || '').toLowerCase().replace(/\s+/g, '');
-    const normalizedDateTime = (dateTime || '').trim();
-
-    // "MM/DD HH:MM" → 총 분 수로 변환
-    const toMin = (dt: string): number | null => {
-      const m = dt.match(/(\d{2})\/(\d{2})\s+(\d{2}):(\d{2})/);
-      if (!m) return null;
-      return parseInt(m[1], 10) * 43200 + parseInt(m[2], 10) * 1440 + parseInt(m[3], 10) * 60 + parseInt(m[4], 10);
-    };
-
-    return list.some(approved => {
-      if (approved.amount !== amount) return false;
-      // 같은 은행?
-      if (normalizedIssuer && approved.issuer && !normalizedIssuer.includes(approved.issuer) && !approved.issuer.includes(normalizedIssuer)) return false;
-      // 시간 ±10분?
-      if (normalizedDateTime && approved.dateTime) {
-        const m1 = toMin(normalizedDateTime);
-        const m2 = toMin(approved.dateTime);
-        if (m1 !== null && m2 !== null && Math.abs(m1 - m2) <= 10) return true;
-        if (normalizedDateTime === approved.dateTime) return true;
-        return false;
-      }
-      // 시간 정보 없으면 7일 이내 같은 금액+은행으로 판단하지 않음
-      return false;
-    });
+    const list: ApprovedTxRecord[] = JSON.parse(json);
+    return isApprovedCrossAppDuplicate(list, amount, issuer, dateTime, packageName);
   } catch {
     return false;
   }

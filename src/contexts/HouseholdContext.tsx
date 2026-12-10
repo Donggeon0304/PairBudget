@@ -111,9 +111,7 @@ export const HouseholdProvider: React.FC<HouseholdProviderProps> = ({children}) 
               setJoinRequest(null);
             }
             // AsyncStorage에 공동 은행 목록 동기화 (headless task용)
-            if (data?.coupleAccountBanks && data.coupleAccountBanks.length > 0) {
-              saveCoupleAccountBanks(data.coupleAccountBanks).catch(() => {});
-            }
+            saveCoupleAccountBanks(data?.coupleAccountBanks || []).catch(() => {});
           }
           setIsLoading(false);
         },

@@ -19,7 +19,9 @@ import {
   Share,
   ActivityIndicator,
   Dimensions,
+  KeyboardAvoidingView,
 } from 'react-native';
+import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import Icon from 'react-native-vector-icons/Ionicons';
 import { Colors } from '../../theme/colors';
 import { Spacing, BorderRadius } from '../../theme/spacing';
@@ -40,6 +42,11 @@ import {
   FixedCostPreference,
 } from '../../services/FixedCostPreferenceService';
 import { analyzeFixedCostsDetailed, FixedCostItem } from '../../utils/FixedCostAnalyzer';
+import {
+  parseCoupleBankEntries,
+  serializeCoupleBankGroups,
+  mergeCoupleKeywords,
+} from '../../utils/coupleBank';
 import { formatCurrency } from '../../utils/formatCurrency';
 import { useFiscalCycle } from '../../contexts/FiscalCycleContext';
 import { DraggableList } from '../../components/DraggableList';
@@ -202,6 +209,7 @@ const getAvatarDisplay = (photoURL?: string, displayName?: string): string => {
 // ─── Settings Screen ─────────────────────────────────────────────────────────
 
 const SettingsScreen: React.FC = () => {
+  const insets = useSafeAreaInsets();
   const { user, logout, updateUserProfile, linkWithGoogle, isGoogleLinked } = useAuth();
   const { household, categories, updateHouseholdName, addCategory, updateCategory, batchUpdateCategories, deleteCategory, resetCategories, resetTransactions, setCoupleAccountBanks, leaveHousehold, getMemberProfiles } = useHousehold();
   const { showAlert } = useAlert();
@@ -233,7 +241,9 @@ const SettingsScreen: React.FC = () => {
   const [coupleBankModalVisible, setCoupleBankModalVisible] = useState(false);
   const [selectedBanks, setSelectedBanks] = useState<string[]>(household?.coupleAccountBanks || []);
   const [bankTab, setBankTab] = useState<'all' | 'bank' | 'card'>('all');
-  const [coupleAccountItems, setCoupleAccountItems] = useState<{ id: string; packageName: string; keyword: string }[]>([]);
+  const [coupleAccountItems, setCoupleAccountItems] = useState<
+    { id: string; packageName: string; keywords: string[]; draftInput: string }[]
+  >([]);
 
   const fiscalCycle = useFiscalCycle();
   const [fixedCostExcludeModalVisible, setFixedCostExcludeModalVisible] = useState(false);
@@ -261,7 +271,7 @@ const SettingsScreen: React.FC = () => {
   const householdName = household?.name || '';
   const inviteCode = household?.inviteCode || '';
   const memberCount = household?.members?.length ?? 0;
-  const coupleBankCount = household?.coupleAccountBanks?.length || 0;
+  const coupleBankCount = parseCoupleBankEntries(household?.coupleAccountBanks || []).length;
 
   // ─── 멤버 프로필 로드 ────────────────────────────────────────────────────────
   useEffect(() => {
@@ -649,15 +659,13 @@ const SettingsScreen: React.FC = () => {
 
   // 공동 통장/카드 관리
   const handleOpenCoupleBankModal = () => {
-    const rawList = household?.coupleAccountBanks || [];
-    const items = rawList.map((entry, idx) => {
-      const [packageName, ...rest] = entry.split(':');
-      return {
-        id: `${packageName}_${idx}_${Date.now()}`,
-        packageName,
-        keyword: rest.join(':'),
-      };
-    });
+    const groups = parseCoupleBankEntries(household?.coupleAccountBanks || []);
+    const items = groups.map((group, idx) => ({
+      id: `${group.packageName}_${idx}_${Date.now()}`,
+      packageName: group.packageName,
+      keywords: group.keywords,
+      draftInput: '',
+    }));
     setCoupleAccountItems(items);
     setBankTab('all');
     setCoupleBankModalVisible(true);
@@ -674,16 +682,46 @@ const SettingsScreen: React.FC = () => {
           {
             id: `${packageName}_${Date.now()}`,
             packageName,
-            keyword: '',
+            keywords: [],
+            draftInput: '',
           },
         ];
       }
     });
   };
 
-  const handleUpdateBankKeyword = (id: string, keyword: string) => {
+  const handleDraftKeywordChange = (id: string, text: string) => {
     setCoupleAccountItems(prev =>
-      prev.map(item => (item.id === id ? { ...item, keyword } : item)),
+      prev.map(item => {
+        if (item.id !== id) return item;
+        if (/[,;]/.test(text)) {
+          const parts = text.split(/[,;]/);
+          const trailing = parts.pop() || '';
+          const merged = mergeCoupleKeywords(item.keywords, parts.join(','));
+          return { ...item, keywords: merged, draftInput: trailing };
+        }
+        return { ...item, draftInput: text };
+      }),
+    );
+  };
+
+  const handleAddBankKeyword = (id: string) => {
+    setCoupleAccountItems(prev =>
+      prev.map(item => {
+        if (item.id !== id) return item;
+        const nextKeywords = mergeCoupleKeywords(item.keywords, item.draftInput);
+        return { ...item, keywords: nextKeywords, draftInput: '' };
+      }),
+    );
+  };
+
+  const handleRemoveBankKeyword = (id: string, keyword: string) => {
+    setCoupleAccountItems(prev =>
+      prev.map(item =>
+        item.id === id
+          ? { ...item, keywords: item.keywords.filter(k => k !== keyword) }
+          : item,
+      ),
     );
   };
 
@@ -693,9 +731,11 @@ const SettingsScreen: React.FC = () => {
 
   const handleSaveCoupleBanks = async () => {
     try {
-      const serialized = coupleAccountItems.map(item =>
-        item.keyword.trim() ? `${item.packageName}:${item.keyword.trim()}` : item.packageName,
-      );
+      const groups = coupleAccountItems.map(item => ({
+        packageName: item.packageName,
+        keywords: mergeCoupleKeywords(item.keywords, item.draftInput),
+      }));
+      const serialized = serializeCoupleBankGroups(groups);
       setSelectedBanks(serialized);
       await setCoupleAccountBanks(serialized);
       await saveCoupleAccountBanks(serialized); // AsyncStorage 캐싱 (headless task용)
@@ -1345,21 +1385,37 @@ const SettingsScreen: React.FC = () => {
         animationType="slide"
         onRequestClose={() => setCoupleBankModalVisible(false)}
       >
-        <View style={styles.modalOverlay}>
-          <View style={[styles.modalContainer, styles.categoryModalContainer, { maxHeight: '88%' }]}>
+        <KeyboardAvoidingView
+          style={[
+            styles.modalOverlay,
+            {
+              paddingTop: Math.max(insets.top, Spacing.md),
+              paddingBottom: Math.max(insets.bottom, Spacing.md),
+            },
+          ]}
+          behavior={Platform.OS === 'ios' ? 'padding' : undefined}
+        >
+          <View style={[styles.modalContainer, styles.categoryModalContainer, { height: '82%', maxHeight: '88%' }]}>
             <View style={styles.categoryModalHeader}>
-              <View>
-                <Text style={styles.modalTitle}>공동 계좌 / 카드 설정</Text>
-                <Text style={{ fontSize: 12, color: Colors.TextMuted, marginTop: 2 }}>
+              <View style={{ flex: 1, marginRight: 12 }}>
+                <Text style={[styles.modalTitle, { marginBottom: 2 }]}>공동 계좌 / 카드 설정</Text>
+                <Text style={{ fontSize: 12, color: Colors.TextMuted }}>
                   등록된 알림은 공동으로 자동 분류됩니다
                 </Text>
               </View>
-              <TouchableOpacity onPress={() => setCoupleBankModalVisible(false)}>
+              <TouchableOpacity
+                onPress={() => setCoupleBankModalVisible(false)}
+                hitSlop={{ top: 8, bottom: 8, left: 8, right: 8 }}
+              >
                 <Icon name="close" size={24} color={Colors.TextSecondary} />
               </TouchableOpacity>
             </View>
 
-            <ScrollView style={{ flex: 1 }} showsVerticalScrollIndicator={false}>
+            <ScrollView
+              style={{ flex: 1 }}
+              showsVerticalScrollIndicator={false}
+              keyboardShouldPersistTaps="handled"
+            >
               {/* ── 1. 상단: 선택된 공동 계좌/카드 목록 ── */}
               <View style={{ paddingHorizontal: 16, marginTop: 8, marginBottom: 16 }}>
                 <View style={{ flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between', marginBottom: 8 }}>
@@ -1415,7 +1471,7 @@ const SettingsScreen: React.FC = () => {
                           }}
                         >
                           <View style={{ flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between' }}>
-                            <View style={{ flexDirection: 'row', alignItems: 'center', flex: 1 }}>
+                            <View style={{ flexDirection: 'row', alignItems: 'center', flex: 1, marginRight: 8 }}>
                               <View style={{
                                 width: 32,
                                 height: 32,
@@ -1431,7 +1487,10 @@ const SettingsScreen: React.FC = () => {
                                   {bankInfo.initial}
                                 </Text>
                               </View>
-                              <Text style={{ fontSize: 15, fontWeight: '700', color: Colors.Text }}>
+                              <Text
+                                style={{ fontSize: 15, fontWeight: '700', color: Colors.Text, flexShrink: 1 }}
+                                numberOfLines={1}
+                              >
                                 {bankInfo.name}
                               </Text>
                             </View>
@@ -1443,14 +1502,52 @@ const SettingsScreen: React.FC = () => {
                             </TouchableOpacity>
                           </View>
 
-                          {/* 식별 번호 (선택) */}
+                          {/* 식별 번호 복수 등록 (선택) */}
+                          {item.keywords.length > 0 && (
+                            <View style={{
+                              flexDirection: 'row',
+                              flexWrap: 'wrap',
+                              gap: 6,
+                              marginTop: 10,
+                            }}>
+                              {item.keywords.map(kw => (
+                                <TouchableOpacity
+                                  key={kw}
+                                  onPress={() => handleRemoveBankKeyword(item.id, kw)}
+                                  activeOpacity={0.7}
+                                  style={{
+                                    flexDirection: 'row',
+                                    alignItems: 'center',
+                                    gap: 4,
+                                    maxWidth: '100%',
+                                    paddingHorizontal: 8,
+                                    paddingVertical: 4,
+                                    borderRadius: BorderRadius.sm,
+                                    backgroundColor: Colors.Primary + '14',
+                                    borderWidth: 1,
+                                    borderColor: Colors.Primary + '40',
+                                  }}
+                                >
+                                  <Text
+                                    style={{ fontSize: 12, fontWeight: '700', color: Colors.Primary, flexShrink: 1 }}
+                                    numberOfLines={1}
+                                  >
+                                    {kw}
+                                  </Text>
+                                  <Icon name="close" size={12} color={Colors.Primary} />
+                                </TouchableOpacity>
+                              ))}
+                            </View>
+                          )}
+
                           <View style={{
                             flexDirection: 'row',
                             alignItems: 'center',
                             marginTop: 10,
                             backgroundColor: Colors.Background,
                             borderRadius: BorderRadius.sm,
-                            paddingHorizontal: 10,
+                            paddingLeft: 10,
+                            paddingRight: 4,
                             paddingVertical: 4,
                             borderWidth: 1,
                             borderColor: Colors.Divider,
@@ -1459,22 +1556,42 @@ const SettingsScreen: React.FC = () => {
                             <TextInput
                               style={{
                                 flex: 1,
+                                minWidth: 0,
                                 fontSize: 13,
                                 color: Colors.Text,
                                 paddingVertical: 4,
                               }}
-                              placeholder="계좌/카드 끝 4자리"
+                              placeholder="끝 4자리 입력 (예: 1893)"
                               placeholderTextColor={Colors.TextMuted}
-                              value={item.keyword}
-                              onChangeText={val => handleUpdateBankKeyword(item.id, val)}
-                              maxLength={10}
+                              value={item.draftInput}
+                              onChangeText={val => handleDraftKeywordChange(item.id, val)}
+                              onSubmitEditing={() => handleAddBankKeyword(item.id)}
+                              returnKeyType="done"
+                              maxLength={30}
                             />
-                            {item.keyword ? (
-                              <TouchableOpacity onPress={() => handleUpdateBankKeyword(item.id, '')}>
-                                <Icon name="close" size={14} color={Colors.TextMuted} />
+                            {item.draftInput.trim().length > 0 && (
+                              <TouchableOpacity
+                                onPress={() => handleAddBankKeyword(item.id)}
+                                style={{
+                                  flexShrink: 0,
+                                  paddingHorizontal: 10,
+                                  paddingVertical: 5,
+                                  borderRadius: BorderRadius.sm - 2,
+                                  backgroundColor: Colors.Primary,
+                                  marginLeft: 4,
+                                }}
+                              >
+                                <Text style={{ fontSize: 12, fontWeight: '700', color: '#FFFFFF' }}>
+                                  추가
+                                </Text>
                               </TouchableOpacity>
-                            ) : null}
+                            )}
                           </View>
+                          <Text style={{ fontSize: 11, color: Colors.TextMuted, marginTop: 6 }}>
+                            {item.keywords.length > 0 || item.draftInput.trim().length > 0
+                              ? '등록된 번호 중 하나라도 포함된 알림만 공동으로 분류됩니다'
+                              : '번호 미입력 시 이 앱의 모든 알림이 공동으로 분류됩니다'}
+                          </Text>
                         </View>
                       );
                     })}
@@ -1546,7 +1663,7 @@ const SettingsScreen: React.FC = () => {
                         onPress={() => handleToggleBank(bank.packageName)}
                         activeOpacity={0.6}
                       >
-                        <View style={{ flexDirection: 'row', alignItems: 'center' }}>
+                        <View style={{ flexDirection: 'row', alignItems: 'center', flex: 1, marginRight: 8 }}>
                           <View style={{
                             width: 32,
                             height: 32,
@@ -1566,11 +1683,15 @@ const SettingsScreen: React.FC = () => {
                               {bank.initial}
                             </Text>
                           </View>
-                          <Text style={{
-                            fontSize: 14,
-                            fontWeight: isSelected ? '700' : '500',
-                            color: isSelected ? Colors.Primary : Colors.Text,
-                          }}>
+                          <Text
+                            style={{
+                              fontSize: 14,
+                              fontWeight: isSelected ? '700' : '500',
+                              color: isSelected ? Colors.Primary : Colors.Text,
+                              flexShrink: 1,
+                            }}
+                            numberOfLines={1}
+                          >
                             {bank.name}
                           </Text>
                         </View>
@@ -1603,7 +1724,7 @@ const SettingsScreen: React.FC = () => {
               </TouchableOpacity>
             </View>
           </View>
-        </View>
+        </KeyboardAvoidingView>
       </Modal>
     );
   };
