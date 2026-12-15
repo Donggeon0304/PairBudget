@@ -31,6 +31,7 @@ const CATEGORY_ICON_MAP: Record<string, string> = {
   '공과금': 'flash-outline',
   '통신비': 'phone-portrait-outline',
   '인터넷': 'wifi-outline',
+  '세탁': 'shirt-outline',
   '주거/통신': 'home-outline',
   '주거/생활': 'home-outline',
   // 문화/여가

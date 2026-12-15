@@ -104,7 +104,7 @@ export interface PendingTransaction {
   isCouple?: boolean; // 공동 통장 자동 판별
 }
 
-// FORCE_RELOAD_v3: 55 categories (universal defaults)
+// FORCE_RELOAD_v3: 56 categories (universal defaults)
 export const DEFAULT_CATEGORIES: Omit<Category, 'id'>[] = [
   // ── 식비 (6개) ──
   { name: '외식', group: '식비', icon: 'restaurant-outline', color: '#FF6B6B', type: 'expense', order: 0, isDefault: true },
@@ -128,42 +128,43 @@ export const DEFAULT_CATEGORIES: Omit<Category, 'id'>[] = [
   { name: '뷰티/화장품', group: '쇼핑', icon: 'sparkles-outline', color: '#FFA8D2', type: 'expense', order: 16, isDefault: true },
   { name: '가전/전자', group: '쇼핑', icon: 'tv-outline', color: '#B33771', type: 'expense', order: 17, isDefault: true },
   { name: '소품/잡화', group: '쇼핑', icon: 'cube-outline', color: '#E056A0', type: 'expense', order: 18, isDefault: true },
-  // ── 주거/생활 (5개) ──
+  // ── 주거/생활 (6개) ──
   { name: '월세', group: '주거/생활', icon: 'home-outline', color: '#00CEC9', type: 'expense', order: 19, isDefault: true },
   { name: '관리비', group: '주거/생활', icon: 'business-outline', color: '#00B894', type: 'expense', order: 20, isDefault: true },
   { name: '공과금', group: '주거/생활', icon: 'flash-outline', color: '#55EFC4', type: 'expense', order: 21, isDefault: true },
   { name: '통신비', group: '주거/생활', icon: 'phone-portrait-outline', color: '#00D2D3', type: 'expense', order: 22, isDefault: true },
   { name: '인터넷', group: '주거/생활', icon: 'wifi-outline', color: '#01A3A4', type: 'expense', order: 23, isDefault: true },
+  { name: '세탁', group: '주거/생활', icon: 'shirt-outline', color: '#00B4D8', type: 'expense', order: 24, isDefault: true },
   // ── 문화/여가 (6개) ──
-  { name: '영화/공연', group: '문화/여가', icon: 'film-outline', color: '#A29BFE', type: 'expense', order: 24, isDefault: true },
-  { name: '취미', group: '문화/여가', icon: 'color-palette-outline', color: '#6C5CE7', type: 'expense', order: 25, isDefault: true },
-  { name: '운동', group: '문화/여가', icon: 'fitness-outline', color: '#FDA7DF', type: 'expense', order: 26, isDefault: true },
-  { name: '여행', group: '문화/여가', icon: 'airplane-outline', color: '#C44569', type: 'expense', order: 27, isDefault: true },
-  { name: '구독서비스', group: '문화/여가', icon: 'play-circle-outline', color: '#786FA6', type: 'expense', order: 28, isDefault: true },
-  { name: '게임', group: '문화/여가', icon: 'game-controller-outline', color: '#9B59B6', type: 'expense', order: 29, isDefault: true },
+  { name: '영화/공연', group: '문화/여가', icon: 'film-outline', color: '#A29BFE', type: 'expense', order: 25, isDefault: true },
+  { name: '취미', group: '문화/여가', icon: 'color-palette-outline', color: '#6C5CE7', type: 'expense', order: 26, isDefault: true },
+  { name: '운동', group: '문화/여가', icon: 'fitness-outline', color: '#FDA7DF', type: 'expense', order: 27, isDefault: true },
+  { name: '여행', group: '문화/여가', icon: 'airplane-outline', color: '#C44569', type: 'expense', order: 28, isDefault: true },
+  { name: '구독서비스', group: '문화/여가', icon: 'play-circle-outline', color: '#786FA6', type: 'expense', order: 29, isDefault: true },
+  { name: '게임', group: '문화/여가', icon: 'game-controller-outline', color: '#9B59B6', type: 'expense', order: 30, isDefault: true },
   // ── 의료/건강 (4개) ──
-  { name: '병원', group: '의료/건강', icon: 'medical-outline', color: '#55EFC4', type: 'expense', order: 30, isDefault: true },
-  { name: '약국', group: '의료/건강', icon: 'bandage-outline', color: '#00B894', type: 'expense', order: 31, isDefault: true },
-  { name: '건강식품', group: '의료/건강', icon: 'nutrition-outline', color: '#1ABC9C', type: 'expense', order: 32, isDefault: true },
-  { name: '피트니스', group: '의료/건강', icon: 'barbell-outline', color: '#2ECC71', type: 'expense', order: 33, isDefault: true },
+  { name: '병원', group: '의료/건강', icon: 'medical-outline', color: '#55EFC4', type: 'expense', order: 31, isDefault: true },
+  { name: '약국', group: '의료/건강', icon: 'bandage-outline', color: '#00B894', type: 'expense', order: 32, isDefault: true },
+  { name: '건강식품', group: '의료/건강', icon: 'nutrition-outline', color: '#1ABC9C', type: 'expense', order: 33, isDefault: true },
+  { name: '피트니스', group: '의료/건강', icon: 'barbell-outline', color: '#2ECC71', type: 'expense', order: 34, isDefault: true },
   // ── 교육 (3개) ──
-  { name: '학원', group: '교육', icon: 'school-outline', color: '#81ECEC', type: 'expense', order: 34, isDefault: true },
-  { name: '교재', group: '교육', icon: 'book-outline', color: '#00CEC9', type: 'expense', order: 35, isDefault: true },
-  { name: '온라인강의', group: '교육', icon: 'desktop-outline', color: '#0984E3', type: 'expense', order: 36, isDefault: true },
+  { name: '학원', group: '교육', icon: 'school-outline', color: '#81ECEC', type: 'expense', order: 35, isDefault: true },
+  { name: '교재', group: '교육', icon: 'book-outline', color: '#00CEC9', type: 'expense', order: 36, isDefault: true },
+  { name: '온라인강의', group: '교육', icon: 'desktop-outline', color: '#0984E3', type: 'expense', order: 37, isDefault: true },
   // ── 경조사 (3개) ──
-  { name: '축의금/부의금', group: '경조사', icon: 'heart-outline', color: '#F8A5C2', type: 'expense', order: 37, isDefault: true },
-  { name: '선물', group: '경조사', icon: 'gift-outline', color: '#F78FB3', type: 'expense', order: 38, isDefault: true },
-  { name: '모임비', group: '경조사', icon: 'people-outline', color: '#E66767', type: 'expense', order: 39, isDefault: true },
+  { name: '축의금/부의금', group: '경조사', icon: 'heart-outline', color: '#F8A5C2', type: 'expense', order: 38, isDefault: true },
+  { name: '선물', group: '경조사', icon: 'gift-outline', color: '#F78FB3', type: 'expense', order: 39, isDefault: true },
+  { name: '모임비', group: '경조사', icon: 'people-outline', color: '#E66767', type: 'expense', order: 40, isDefault: true },
   // ── 금융 (5개) ──
-  { name: '보험', group: '금융', icon: 'shield-checkmark-outline', color: '#636E72', type: 'expense', order: 40, isDefault: true },
-  { name: '세금', group: '금융', icon: 'receipt-outline', color: '#2D3436', type: 'expense', order: 41, isDefault: true },
-  { name: '대출이자', group: '금융', icon: 'trending-down-outline', color: '#B2BEC3', type: 'expense', order: 42, isDefault: true },
-  { name: '저축/투자', group: '금융', icon: 'analytics-outline', color: '#576574', type: 'expense', order: 43, isDefault: true },
-  { name: '비상금', group: '금융', icon: 'wallet-outline', color: '#00A8CC', type: 'expense', order: 44, isDefault: true },
+  { name: '보험', group: '금융', icon: 'shield-checkmark-outline', color: '#636E72', type: 'expense', order: 41, isDefault: true },
+  { name: '세금', group: '금융', icon: 'receipt-outline', color: '#2D3436', type: 'expense', order: 42, isDefault: true },
+  { name: '대출이자', group: '금융', icon: 'trending-down-outline', color: '#B2BEC3', type: 'expense', order: 43, isDefault: true },
+  { name: '저축/투자', group: '금융', icon: 'analytics-outline', color: '#576574', type: 'expense', order: 44, isDefault: true },
+  { name: '비상금', group: '금융', icon: 'wallet-outline', color: '#00A8CC', type: 'expense', order: 45, isDefault: true },
   // ── 기타 (3개) ──
-  { name: '편의점', group: '기타', icon: 'storefront-outline', color: '#E17055', type: 'expense', order: 45, isDefault: true },
-  { name: 'ATM/수수료', group: '기타', icon: 'swap-horizontal-outline', color: '#B2BEC3', type: 'expense', order: 46, isDefault: true },
-  { name: '기타지출', group: '기타', icon: 'cash-outline', color: '#636E72', type: 'expense', order: 47, isDefault: true },
+  { name: '편의점', group: '기타', icon: 'storefront-outline', color: '#E17055', type: 'expense', order: 46, isDefault: true },
+  { name: 'ATM/수수료', group: '기타', icon: 'swap-horizontal-outline', color: '#B2BEC3', type: 'expense', order: 47, isDefault: true },
+  { name: '기타지출', group: '기타', icon: 'cash-outline', color: '#636E72', type: 'expense', order: 48, isDefault: true },
   // ── 수입: 급여 (3개) ──
   { name: '월급', group: '급여', icon: 'wallet-outline', color: '#00B894', type: 'income', order: 0, isDefault: true },
   { name: '상여금', group: '급여', icon: 'trophy-outline', color: '#00CEC9', type: 'income', order: 1, isDefault: true },
